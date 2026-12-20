@@ -1,0 +1,332 @@
+--- a/Dassl.pytorch/dassl/config/defaults.py
++++ b/Dassl.pytorch/dassl/config/defaults.py
+@@ -14,7 +14,7 @@
+ _C.RESUME = ""
+ # Set seed to negative value to randomize everything
+ # Set seed to positive value to use a fixed seed
+-_C.SEED = -1
++_C.SEED = 1
+ _C.USE_CUDA = True
+ # Print detailed information
+ # E.g. trainer, dataset, and backbone
+@@ -167,7 +167,7 @@
+ # -1 or 0 means the stepsize is equal to max_epoch
+ _C.OPTIM.STEPSIZE = (-1, )
+ _C.OPTIM.GAMMA = 0.1
+-_C.OPTIM.MAX_EPOCH = 10
++_C.OPTIM.MAX_EPOCH = 100
+ # Set WARMUP_EPOCH larger than 0 to activate warmup training
+ _C.OPTIM.WARMUP_EPOCH = -1
+ # Either linear or constant
+--- a/Dassl.pytorch/dassl/engine/trainer.py
++++ b/Dassl.pytorch/dassl/engine/trainer.py
+@@ -1,6 +1,8 @@
+ import json
+ import time
++import hashlib
+ import numpy as np
++import os
+ import os.path as osp
+ import datetime
+ from collections import OrderedDict
+@@ -227,11 +229,34 @@
+ 
+     def init_writer(self, log_dir):
+         if self.__dict__.get("_writer") is None or self._writer is None:
++            requested_log_dir = log_dir
++            if os.name == "nt" and len(osp.abspath(log_dir)) > 180:
++                digest = hashlib.sha1(
++                    osp.abspath(log_dir).encode("utf-8")
++                ).hexdigest()[:12]
++                log_dir = osp.join(
++                    os.getcwd(), "output", "tensorboard", digest
++                )
++                print(
++                    "TensorBoard path is too long for Windows; redirecting "
++                    "{} -> {}".format(requested_log_dir, log_dir)
++                )
+             print(
+                 "Initializing summary writer for tensorboard "
+                 "with log_dir={}".format(log_dir)
+             )
+-            self._writer = SummaryWriter(log_dir=log_dir)
++            try:
++                self._writer = SummaryWriter(log_dir=log_dir)
++            except OSError as error:
++                # TensorBoard event filenames can exceed the Windows path limit
++                # even when checkpoints and the main log still fit.
++                self._writer = None
++                print(
++                    "Warning: TensorBoard writer could not be initialized "
++                    "({}). Training will continue without TensorBoard.".format(
++                        error
++                    )
++                )
+ 
+     def close_writer(self):
+         if self._writer is not None:
+@@ -528,9 +553,27 @@
+             if self.cfg.TRAIN.CHECKPOINT_FREQ > 0 else False
+         )
+ 
+-        if do_test and self.cfg.TEST.FINAL_MODEL == "best_val":
++        val_freq = max(1, int(getattr(self.cfg.TEST, "VAL_FREQ", 1)))
++        meet_val_freq = last_epoch or (self.epoch + 1) % val_freq == 0
++        if (
++            do_test
++            and self.cfg.TEST.FINAL_MODEL == "best_val"
++            and meet_val_freq
++        ):
+             curr_result = self.test(split="val")
++            tie_break = getattr(
++                self.cfg.TEST, "BEST_VAL_TIE_BREAK", "earliest"
++            ).lower()
++            if tie_break not in {"earliest", "latest"}:
++                raise ValueError(
++                    "TEST.BEST_VAL_TIE_BREAK must be earliest or latest"
++                )
+             is_best = curr_result > self.best_result
++            if (
++                tie_break == "latest"
++                and abs(curr_result - self.best_result) <= 1e-12
++            ):
++                is_best = True
+             if is_best:
+                 self.best_result = curr_result
+                 self.save_model(
+@@ -554,6 +597,14 @@
+         if split is None:
+             split = self.cfg.TEST.SPLIT
+ 
++        blind_export_only = bool(
++            getattr(self.cfg.TEST, "BLIND_EXPORT_ONLY", False)
++        )
++        if blind_export_only and str(split).lower() != "test":
++            raise ValueError(
++                "TEST.BLIND_EXPORT_ONLY is valid only for the test split"
++            )
++
+         if split == "val" and self.val_loader is not None:
+             data_loader = self.val_loader
+             print("Do evaluation on {} set".format(split))
+@@ -565,25 +616,51 @@
+             img_path = batch['impath']
+             input, label = self.parse_batch_test(batch)
+             output = self.model_inference(input)
+-            self.evaluator.process(output, label)
++            if not blind_export_only:
++                self.evaluator.process(output, label)
+             for i in range(len(img_path)):
++                logits = output[i].detach().cpu()
+                 res_json[img_path[i]] = {
+-                    'predict': output[i].cpu().numpy().tolist(),
+-                    'gt': label[i].cpu().numpy().tolist()
++                    'predict': logits.numpy().tolist(),
++                    'prediction': int(logits.argmax().item()),
+                 }
+-        with open(output_file, 'w') as f:
+-            json.dump(res_json, f)
++                if not blind_export_only:
++                    res_json[img_path[i]]["gt"] = int(
++                        label[i].detach().cpu().item()
++                    )
++                else:
++                    continue
++        with open(output_file, 'w', encoding='utf-8') as f:
++            json.dump(res_json, f, ensure_ascii=False)
++        print('Per-sample predictions are saved to "{}"'.format(output_file))
++        if blind_export_only:
++            print(
++                "Blind export completed: labels, metrics, and diagnostics "
++                "were not exposed. Submit output.json to the independent "
++                "evaluator."
++            )
++            return 0.0
+         results = self.evaluator.evaluate()
+ 
+         for k, v in results.items():
+             tag = "{}/{}".format(split, k)
+             self.write_scalar(tag, v, self.epoch)
+ 
+-        return list(results.values())[0]
++        selection_metric = getattr(self.cfg.TEST, "SELECTION_METRIC", "accuracy")
++        if selection_metric not in results:
++            raise KeyError(
++                "selection metric '{}' is unavailable; choose from {}".format(
++                    selection_metric, list(results.keys())
++                )
++            )
++        return results[selection_metric]
+ 
+     @torch.no_grad()
+     def test(self, split=None):
+         """A generic testing pipeline."""
++        if getattr(self.cfg.TEST, "SAVE_PREDICTIONS", False):
++            return self.output_test(split)
++
+         self.set_model_mode("eval")
+         self.evaluator.reset()
+ 
+@@ -608,7 +685,14 @@
+             tag = "{}/{}".format(split, k)
+             self.write_scalar(tag, v, self.epoch)
+ 
+-        return list(results.values())[0]
++        selection_metric = getattr(self.cfg.TEST, "SELECTION_METRIC", "accuracy")
++        if selection_metric not in results:
++            raise KeyError(
++                "selection metric '{}' is unavailable; choose from {}".format(
++                    selection_metric, list(results.keys())
++                )
++            )
++        return results[selection_metric]
+ 
+     def model_inference(self, input):
+         return self.model(input)
+--- a/Dassl.pytorch/dassl/evaluation/evaluator.py
++++ b/Dassl.pytorch/dassl/evaluation/evaluator.py
+@@ -2,7 +2,7 @@
+ import os.path as osp
+ from collections import OrderedDict, defaultdict
+ import torch
+-from sklearn.metrics import f1_score, confusion_matrix
++from sklearn.metrics import confusion_matrix, f1_score, recall_score
+ 
+ from .build import EVALUATOR_REGISTRY
+ 
+@@ -35,6 +35,7 @@
+         self._per_class_res = None
+         self._y_true = []
+         self._y_pred = []
++        self._y_score = []
+         if cfg.TEST.PER_CLASS_RESULT:
+             assert lab2cname is not None
+             self._per_class_res = defaultdict(list)
+@@ -44,6 +45,7 @@
+         self._total = 0
+         self._y_true = []
+         self._y_pred = []
++        self._y_score = []
+         if self._per_class_res is not None:
+             self._per_class_res = defaultdict(list)
+ 
+@@ -57,6 +59,7 @@
+ 
+         self._y_true.extend(gt.data.cpu().numpy().tolist())
+         self._y_pred.extend(pred.data.cpu().numpy().tolist())
++        self._y_score.extend(torch.softmax(mo, dim=1).data.cpu().numpy().tolist())
+ 
+         if self._per_class_res is not None:
+             for i, label in enumerate(gt):
+@@ -66,28 +69,50 @@
+ 
+     def evaluate(self):
+         results = OrderedDict()
++        y_true = np.asarray(self._y_true)
++        y_pred = np.asarray(self._y_pred)
++        y_score = np.asarray(self._y_score)
++        labels = np.arange(y_score.shape[1])
++
+         acc = 100.0 * self._correct / self._total
+-        err = 100.0 - acc
+         macro_f1 = 100.0 * f1_score(
+-            self._y_true,
+-            self._y_pred,
++            y_true,
++            y_pred,
+             average="macro",
+-            labels=np.unique(self._y_true)
++            labels=labels,
++            zero_division=0
+         )
++        per_class_recall = 100.0 * recall_score(
++            y_true,
++            y_pred,
++            average=None,
++            labels=labels,
++            zero_division=0,
++        )
++        balanced_accuracy = float(np.mean(per_class_recall))
+ 
+         # The first value will be returned by trainer.test()
+         results["accuracy"] = acc
+-        results["error_rate"] = err
+         results["macro_f1"] = macro_f1
++        results["balanced_accuracy"] = balanced_accuracy
++        for label, recall in zip(labels, per_class_recall):
++            results[f"recall_class_{int(label)}"] = float(recall)
+ 
+-        print(
+-            "=> result\n"
+-            f"* total: {self._total:,}\n"
+-            f"* correct: {self._correct:,}\n"
+-            f"* accuracy: {acc:.2f}%\n"
+-            f"* error: {err:.2f}%\n"
+-            f"* macro_f1: {macro_f1:.2f}%"
+-        )
++        metric_lines = [
++            "=> result",
++            f"* total: {self._total:,}",
++            f"* correct: {self._correct:,}",
++            f"* accuracy: {acc:.2f}%",
++            f"* macro_f1: {macro_f1:.2f}%",
++            f"* balanced_accuracy: {balanced_accuracy:.2f}%",
++            "* per_class_recall: "
++            + ", ".join(
++                f"class_{int(label)}={recall:.2f}%"
++                for label, recall in zip(labels, per_class_recall)
++            ),
++        ]
++
++        print("\n".join(metric_lines))
+ 
+         if self._per_class_res is not None:
+             labels = list(self._per_class_res.keys())
+--- a/Dassl.pytorch/dassl/optim/lr_scheduler.py
++++ b/Dassl.pytorch/dassl/optim/lr_scheduler.py
+@@ -1,6 +1,8 @@
+ """
+ Modified from https://github.com/KaiyangZhou/deep-person-reid
+ """
++import inspect
++
+ import torch
+ from torch.optim.lr_scheduler import _LRScheduler
+ 
+@@ -19,7 +21,10 @@
+     ):
+         self.successor = successor
+         self.warmup_epoch = warmup_epoch
+-        super().__init__(optimizer, last_epoch, verbose)
++        if "verbose" in inspect.signature(_LRScheduler.__init__).parameters:
++            super().__init__(optimizer, last_epoch, verbose)
++        else:
++            super().__init__(optimizer, last_epoch)
+ 
+     def get_lr(self):
+         raise NotImplementedError
+--- a/Dassl.pytorch/dassl/utils/torchtools.py
++++ b/Dassl.pytorch/dassl/utils/torchtools.py
+@@ -106,15 +106,18 @@
+ 
+     map_location = None if torch.cuda.is_available() else "cpu"
+ 
++    load_kwargs = {"map_location": map_location}
++    if "weights_only" in torch.load.__code__.co_varnames:
++        load_kwargs["weights_only"] = False
++
+     try:
+-        checkpoint = torch.load(fpath, map_location=map_location)
++        checkpoint = torch.load(fpath, **load_kwargs)
+ 
+     except UnicodeDecodeError:
+         pickle.load = partial(pickle.load, encoding="latin1")
+         pickle.Unpickler = partial(pickle.Unpickler, encoding="latin1")
+-        checkpoint = torch.load(
+-            fpath, pickle_module=pickle, map_location=map_location
+-        )
++        load_kwargs["pickle_module"] = pickle
++        checkpoint = torch.load(fpath, **load_kwargs)
+ 
+     except Exception:
+         print('Unable to load checkpoint from "{}"'.format(fpath))

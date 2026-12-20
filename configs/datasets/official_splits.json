@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "protocol": "biomedcoop_official_only_v1",
+  "datasets": {
+    "LungColon": {
+      "filename": "split_LungColon.json",
+      "canonical_json_sha256": "bc6f82e177eb4334bb011209343aa9c3113eb9a38ef2f886a2149f568689885f",
+      "counts": {
+        "train": 12500,
+        "val": 5000,
+        "test": 7500
+      },
+      "source": "https://github.com/HealthX-Lab/BiomedCoOp/blob/23710b0b867e8cb4a5ea95b0ccbaa5e35203db0d/data/LungColon/split_LungColon.json",
+      "snapshot": "artifacts/lungcolon_setup_20261103/upstream/data/LungColon/split_LungColon.json"
+    },
+    "BUSI": {
+      "filename": "split_BUSI.json",
+      "canonical_json_sha256": "1db914afebdbeabe3b02764c8b55de9e8bb445c385d333078e64489fde07cb22",
+      "counts": {
+        "train": 389,
+        "val": 155,
+        "test": 236
+      },
+      "source": "https://github.com/HealthX-Lab/BiomedCoOp/blob/main/data/BUSI/split_BUSI.json"
+    },
+    "CHMNIST": {
+      "filename": "split_CHMNIST.json",
+      "canonical_json_sha256": "524b53cb3fb7b74b91383cc21504350ee5dd47244b40aadacae5e769c9ccaae7",
+      "counts": {
+        "train": 2496,
+        "val": 1000,
+        "test": 1504
+      },
+      "source": "https://github.com/HealthX-Lab/BiomedCoOp/blob/main/data/CHMNIST/split_CHMNIST.json"
+    },
+    "Kvasir": {
+      "filename": "split_Kvasir.json",
+      "canonical_json_sha256": "2c6401303e3740f252749407b1f91c9dd8fa1f7a513265a0945d4aff42ff72e0",
+      "counts": {
+        "train": 2000,
+        "val": 800,
+        "test": 1200
+      },
+      "source": "https://github.com/HealthX-Lab/BiomedCoOp/blob/main/data/Kvasir/split_Kvasir.json"
+    }
+  }
+}
